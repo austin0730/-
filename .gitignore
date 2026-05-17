@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+
+# Local dependency folders generated for this workspace
+local_python_deps/
+python_deps/
+
+# Temporary and lock files
+~$*.xlsx
+*.tmp
+*.log
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
