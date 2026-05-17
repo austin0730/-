@@ -10,6 +10,17 @@ python_deps/
 *.tmp
 *.log
 
+# Generated model outputs
+debug_panel.xlsx
+processed_data.xlsx
+dfm_factors*.xlsx
+dfm_latest_params*.xlsx
+dfm_mle*_diagnostics.xlsx
+factor_loadings*.xlsx
+gdp_weekly_nowcasts*.xlsx
+quarter_final_prediction_vs_actual*.xlsx
+quarter_final_prediction_vs_actual*.png
+
 # OS/editor noise
 .DS_Store
 Thumbs.db
