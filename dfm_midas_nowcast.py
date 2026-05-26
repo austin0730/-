@@ -1,541 +1,442 @@
-import pandas as pd
+import argparse
+import warnings
+from dataclasses import dataclass
+
 import numpy as np
+import pandas as pd
 import statsmodels.api as sm
-import matplotlib.pyplot as plt
 from scipy.optimize import minimize
-import sxtwl
-from datetime import date
-import sys
 
-# --- Matplotlib Settings for Chinese Characters ---
-plt.rcParams['font.sans-serif'] = ['SimHei']
-plt.rcParams['axes.unicode_minus'] = False
 
-# --- PART 1: DFM FOR FACTOR EXTRACTION (Vectorized & Robust Preprocessing) ---
+@dataclass(frozen=True)
+class ModelConfig:
+    file_path: str = "样本.xlsx"
+    prediction_start_year: int = 2024
+    prediction_end_year: int = 2024
+    max_backtest_quarters: int = 4
+    training_window_years: int = 3
+    dfm_window_years: int = 2
+    dfm_maxiter: int = 60
+    run_dfm_stage: bool = True
+    factors_file: str = "grouped_dfm_factors.xlsx"
+    diagnostics_file: str = "grouped_dfm_diagnostics.xlsx"
+    weekly_nowcasts_file: str = "grouped_gdp_weekly_nowcasts.xlsx"
+    quarter_summary_file: str = "grouped_quarter_final_prediction_vs_actual.xlsx"
 
-def get_lunar_date(d):
-    """Converts a pandas datetime object to a lunar date tuple."""
-    d_date = d.to_pydatetime().date()
-    day = sxtwl.fromSolar(int(d_date.year), int(d_date.month), int(d_date.day))
-    return (day.getLunarYear(), day.getLunarMonth(), day.getLunarDay(), day.isLunarLeap())
 
-def extract_weekly_factors(file_path, k_factors, start_date=None, end_date=None):
-    print(f"--- Step 1: Extracting {k_factors} weekly factors using DFM (with YoY Growth & Lunar Adjustment) ---")
-    xls = pd.ExcelFile(file_path)
-    df_weekly_raw = pd.read_excel(xls, '周度', index_col=0, parse_dates=True)
-    df_monthly_raw = pd.read_excel(xls, '月度', index_col=0, parse_dates=True)
+GROUP_NAMES = [
+    "industrial_production",
+    "consumption_services",
+    "real_estate_investment",
+    "external_logistics",
+    "price_disturbance",
+]
 
-    if start_date and end_date:
-        if start_date not in df_weekly_raw.index:
-            nearest_location = df_weekly_raw.index.get_loc(start_date, method='nearest')
-            start_date = df_weekly_raw.index[nearest_location]
-        df_weekly_raw = df_weekly_raw.loc[start_date:end_date]
-        df_monthly_raw = df_monthly_raw.loc[start_date:end_date]
 
-    # --- Data Cleaning ---
-    print("  Cleaning and filtering data...")
-
-    # CRITICAL STEP: Ensure data is sorted chronologically
-    df_weekly_raw.sort_index(inplace=True)
-    df_monthly_raw.sort_index(inplace=True)
-
-    # Filter data to start from 2018 to have enough history for rolling windows
-    df_weekly_raw = df_weekly_raw[df_weekly_raw.index >= '2018-01-01']
-    df_monthly_raw = df_monthly_raw[df_monthly_raw.index >= '2018-01-01']
-
-    # Drop rows with invalid date index (NaT)
-    df_weekly_raw.dropna(axis=0, how='all', inplace=True)
-    df_weekly_raw = df_weekly_raw[df_weekly_raw.index.notna()]
-    df_monthly_raw.dropna(axis=0, how='all', inplace=True)
-    df_monthly_raw = df_monthly_raw[df_monthly_raw.index.notna()]
-
-    # --- Preprocessing (Vectorized Approach) ---
-    print("  Processing weekly data with vectorized Lunar/Standard YoY...")
-
-    # 1. Calculate standard 52-week YoY for all data as a baseline
-    df_weekly_yoy_std = df_weekly_raw.pct_change(52) * 100
-
-    # 2. Calculate Lunar YoY for Q1 dates in a vectorized way
-    # Create a temporary DataFrame with lunar dates
-    df_lunar = pd.DataFrame(index=df_weekly_raw.index)
-    df_lunar['lunar_date'] = [get_lunar_date(d) for d in df_lunar.index]
-    df_lunar['last_year_lunar'] = df_lunar['lunar_date'].apply(lambda x: (x[0] - 1, x[1], x[2], x[3]))
-    
-    # Create a map from lunar date to solar date
-    df_lunar.index.name = 'solar_date' # Explicitly name the index
-    lunar_to_solar_map = df_lunar['lunar_date'].reset_index().set_index('lunar_date')['solar_date'].to_dict()
-    
-    # Map to find the corresponding solar date from last year
-    df_lunar['last_year_solar_dt'] = df_lunar['last_year_lunar'].map(lunar_to_solar_map)
-    
-    # Prepare last year's data for merging
-    df_last_year_values = df_weekly_raw.copy()
-    df_last_year_values.index.name = 'last_year_solar_dt'
-    
-    # Merge to align current data with last year's data based on lunar calendar
-    df_merged = df_lunar.merge(df_weekly_raw, left_index=True, right_index=True, how='left')
-    df_merged = df_merged.merge(df_last_year_values, on='last_year_solar_dt', how='left', suffixes=['_current', '_last_year'])
-    df_merged.index = df_weekly_raw.index
-    
-    # Calculate lunar YoY using aligned data
-    current_cols = [col + '_current' for col in df_weekly_raw.columns]
-    last_year_cols = [col + '_last_year' for col in df_weekly_raw.columns]
-    df_weekly_yoy_lunar = pd.DataFrame(
-        (df_merged[current_cols].values / df_merged[last_year_cols].values - 1) * 100,
-        index=df_weekly_raw.index,
-        columns=df_weekly_raw.columns
+def parse_args() -> ModelConfig:
+    parser = argparse.ArgumentParser(
+        description="Grouped DFM factor extraction plus MIDAS GDP nowcast backtest."
     )
-    # Keep lunar YoY only for Q1
-    condition = df_weekly_yoy_lunar.index.month.isin([1, 2, 3])
-    df_weekly_yoy_lunar.loc[~condition] = np.nan
+    parser.add_argument("--file", default="样本.xlsx")
+    parser.add_argument("--prediction-start-year", type=int, default=2024)
+    parser.add_argument("--prediction-end-year", type=int, default=2024)
+    parser.add_argument("--max-backtest-quarters", type=int, default=4)
+    parser.add_argument("--training-window-years", type=int, default=3)
+    parser.add_argument("--dfm-window-years", type=int, default=2)
+    parser.add_argument("--dfm-maxiter", type=int, default=60)
+    parser.add_argument("--skip-dfm", action="store_true")
+    args = parser.parse_args()
+    return ModelConfig(
+        file_path=args.file,
+        prediction_start_year=args.prediction_start_year,
+        prediction_end_year=args.prediction_end_year,
+        max_backtest_quarters=args.max_backtest_quarters,
+        training_window_years=args.training_window_years,
+        dfm_window_years=args.dfm_window_years,
+        dfm_maxiter=args.dfm_maxiter,
+        run_dfm_stage=not args.skip_dfm,
+    )
 
-    # 3. Combine the two YoY calculations
-    print("  Combining standard and lunar YoY data...")
-    df_weekly_yoy = df_weekly_yoy_lunar.combine_first(df_weekly_yoy_std)
-    
-    # 4. Monthly data: Use as is (already YoY as per user)
-    df_monthly_yoy = df_monthly_raw
-    
-    # 5. Resample to weekly frequency
-    df_monthly_resampled = df_monthly_yoy.resample('W-SUN').last() # Use .last() to avoid interpolation
-    df_weekly_resampled = df_weekly_yoy.resample('W-SUN').last()
 
-    # 6. Combine into a single panel
-    df_hf_panel = pd.concat([df_weekly_resampled, df_monthly_resampled], axis=1)
-    df_hf_panel.sort_index(inplace=True)
+def read_indexed_sheet(file_path: str, sheet_index: int) -> pd.DataFrame:
+    df = pd.read_excel(file_path, sheet_name=sheet_index)
+    date_col = df.columns[0]
+    df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+    df = df.dropna(subset=[date_col]).set_index(date_col).sort_index()
+    df = df.apply(pd.to_numeric, errors="coerce")
+    df = df.dropna(axis=0, how="all")
+    df = df.loc[:, df.notna().any()]
+    return df
 
-    # 7. Final cleaning and standardization
-    panel_std = (df_hf_panel - df_hf_panel.mean()) / df_hf_panel.std()
 
-    # Output processed data to Excel before modeling
-    try:
-        panel_std.to_excel("processed_data.xlsx")
-        print("\nProcessed data successfully exported to processed_data.xlsx")
-    except Exception as e:
-        print(f"\nError exporting data to Excel: {e}")
+def select_columns(df: pd.DataFrame, positions: list[int], prefix: str) -> pd.DataFrame:
+    positions = [i for i in positions if i < df.shape[1]]
+    selected = df.iloc[:, positions].copy()
+    selected.columns = [f"{prefix}_{i:02d}" for i in positions]
+    return selected
 
-    # The model will now proceed to full execution.
-    
-    # Filter for data from 2019 onwards before returning
-    panel_std = panel_std[panel_std.index >= '2019-01-01']
-    print(f"  Final panel shape for DFM: {panel_std.shape}")
 
-    # DFM Model (code below will now be executed)
-    print("\nRunning DFM on the preprocessed panel...")
-    model = sm.tsa.DynamicFactor(panel_std, k_factors=k_factors, factor_order=2, error_order=1)
-    results = model.fit(disp=0)
-    
-    # --- Factor Interpretation ---
-    print("\n--- Factor Interpretation (Top 5 Loadings) ---")
-    # The factor loadings are the first k_factors * n_endog parameters in the results
-    n_endog = panel_std.shape[1]
-    loadings_array = results.params[:n_endog * k_factors].values.reshape(n_endog, k_factors)
-    loadings = pd.DataFrame(loadings_array, index=panel_std.columns)
+def build_group_source_panels(file_path: str) -> dict[str, pd.DataFrame]:
+    weekly_raw = read_indexed_sheet(file_path, 0)
+    monthly_raw = read_indexed_sheet(file_path, 1)
 
-    try:
-        loadings.to_excel("factor_loadings.xlsx")
-        print("\nFactor loadings successfully exported to factor_loadings.xlsx")
-    except Exception as e:
-        print(f"\nError exporting factor loadings to Excel: {e}")
+    weekly_yoy = weekly_raw.pct_change(52, fill_method=None) * 100
+    weekly_yoy = weekly_yoy.replace([np.inf, -np.inf], np.nan).resample("W-SUN").last()
 
-    for i in range(k_factors):
-        factor_name = f"Factor {i+1}"
-        # Get top 5 positive and negative loadings for each factor
-        top_positive = loadings[i].sort_values(ascending=False).head(5)
-        top_negative = loadings[i].sort_values(ascending=True).head(5)
-        print(f"\n{factor_name}:")
-        print("  Top Positive Loadings (indicators most positively correlated with this factor):")
-        print(top_positive)
-        print("\n  Top Negative Loadings (indicators most negatively correlated with this factor):")
-        print(top_negative)
+    monthly_yoy = monthly_raw.replace([np.inf, -np.inf], np.nan).resample("W-SUN").last()
 
-    factors = results.factors.smoothed
-    if not isinstance(factors, pd.DataFrame):
-        factors = pd.DataFrame(factors.T, index=panel_std.index[-len(factors.T):])
-    factors.columns = [f'Factor_{i+1}' for i in range(k_factors)]
-    print("Factor extraction complete.")
+    groups = {
+        "industrial_production": [
+            select_columns(weekly_yoy, list(range(0, 11)), "w_ind"),
+            select_columns(monthly_yoy, [0, 1], "m_ind"),
+        ],
+        "consumption_services": [
+            select_columns(weekly_yoy, [17, 18, 19, 22, 23], "w_cons"),
+            select_columns(monthly_yoy, [8, 9, 10], "m_cons"),
+        ],
+        "real_estate_investment": [
+            select_columns(weekly_yoy, list(range(11, 17)), "w_re"),
+            select_columns(monthly_yoy, [2, 3, 4], "m_re"),
+        ],
+        "external_logistics": [
+            select_columns(weekly_yoy, [20, 21, 24, 25, 28, 29], "w_ext"),
+            select_columns(monthly_yoy, [11, 12], "m_ext"),
+        ],
+        "price_disturbance": [
+            select_columns(weekly_yoy, [26, 27], "w_price"),
+        ],
+    }
 
-    # Plot and save the extracted factors
-    try:
-        print("  Plotting and saving extracted factors...")
-        plt.figure(figsize=(15, 8))
-        factors.plot(subplots=True, title='Extracted Common Factors')
-        plt.tight_layout()
-        plt.savefig('factors_plot.png')
-        plt.close()
-    except Exception as e:
-        print(f"  Error plotting factors: {e}")
+    source_panels = {}
+    for group_name, frames in groups.items():
+        panel = pd.concat(frames, axis=1).sort_index()
+        panel = panel.loc[panel.index >= "2019-01-01"]
+        source_panels[group_name] = panel
+        print(f"Group {group_name}: {panel.shape[1]} indicators")
+    return source_panels
 
-    # --- Save factors to Excel ---
-    try:
-        factors.to_excel("dfm_factors.xlsx")
-        print("  Weekly factors successfully saved to dfm_factors.xlsx")
-    except Exception as e:
-        print(f"  Error saving factors to Excel: {e}")
 
-    return factors
+def prepare_panel_for_dfm(panel: pd.DataFrame) -> pd.DataFrame:
+    panel = panel.copy().replace([np.inf, -np.inf], np.nan)
+    min_obs = max(8, int(len(panel) * 0.20))
+    panel = panel.dropna(axis=1, thresh=min_obs)
 
-# --- PART 2: NLS-BASED CUSTOM MIDAS ---
-def bet_normalized_weights(lags, params):
+    if panel.empty:
+        return panel
+
+    for col in panel.columns:
+        valid = panel[col].dropna()
+        if len(valid) >= 12:
+            lower, upper = valid.quantile([0.01, 0.99])
+            panel[col] = panel[col].clip(lower, upper)
+
+    std = panel.std(skipna=True)
+    panel = panel.loc[:, std > 0]
+    if panel.empty:
+        return panel
+
+    panel = (panel - panel.mean(skipna=True)) / panel.std(skipna=True)
+    return panel.dropna(axis=0, how="all")
+
+
+def orient_and_standardize_factor(factor: pd.Series, panel: pd.DataFrame) -> pd.Series:
+    factor = pd.Series(factor, index=panel.index).astype(float)
+    corr_values = []
+    for col in panel.columns:
+        pair = pd.concat([factor, panel[col]], axis=1).dropna()
+        if len(pair) >= 8:
+            corr_values.append(pair.iloc[:, 0].corr(pair.iloc[:, 1]))
+    mean_corr = np.nanmean(corr_values) if corr_values else np.nan
+    if pd.notna(mean_corr) and mean_corr < 0:
+        factor = -factor
+    std = factor.std(skipna=True)
+    if pd.notna(std) and std > 0:
+        factor = (factor - factor.mean(skipna=True)) / std
+    return factor
+
+
+def extract_one_group_factor(
+    panel: pd.DataFrame,
+    group_name: str,
+    maxiter: int,
+    start_params: np.ndarray | None = None,
+) -> tuple[pd.Series, dict, np.ndarray | None]:
+    panel = prepare_panel_for_dfm(panel)
+    diagnostic = {
+        "Group": group_name,
+        "Rows": len(panel),
+        "Columns": panel.shape[1],
+        "Method": "mle_dfm",
+        "Converged": False,
+        "LLF": np.nan,
+        "Warning_Count": 0,
+        "Fallback_Used": False,
+    }
+
+    if panel.empty or panel.shape[1] == 0:
+        diagnostic["Method"] = "empty"
+        return pd.Series(dtype=float), diagnostic, None
+
+    if panel.shape[1] == 1:
+        factor = panel.iloc[:, 0].copy()
+        diagnostic["Method"] = "single_indicator"
+        diagnostic["Converged"] = True
+        return orient_and_standardize_factor(factor, panel), diagnostic, None
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            model = sm.tsa.DynamicFactor(
+                panel,
+                k_factors=1,
+                factor_order=1,
+                error_order=0,
+                enforce_stationarity=True,
+            )
+            fit_kwargs = {"disp": False, "maxiter": maxiter, "method": "lbfgs"}
+            if start_params is not None and len(start_params) == len(model.start_params):
+                fit_kwargs["start_params"] = start_params
+                fit_kwargs["transformed"] = True
+                diagnostic["Warm_Start_Used"] = True
+            else:
+                diagnostic["Warm_Start_Used"] = False
+            results = model.fit(**fit_kwargs)
+            smoothed = results.factors.smoothed
+            if isinstance(smoothed, pd.DataFrame):
+                factor = smoothed.iloc[:, 0]
+            else:
+                arr = np.asarray(smoothed)
+                if arr.ndim == 2 and arr.shape[0] == 1:
+                    arr = arr[0]
+                elif arr.ndim == 2:
+                    arr = arr[:, 0]
+                factor = pd.Series(arr, index=panel.index[-len(arr):])
+            factor = orient_and_standardize_factor(factor, panel.loc[factor.index])
+            diagnostic["Converged"] = bool(results.mle_retvals.get("converged", False))
+            diagnostic["LLF"] = results.llf
+            diagnostic["Warning_Count"] = len(caught)
+            diagnostic["Parameter_Count"] = len(results.params)
+            return factor, diagnostic, np.asarray(results.params)
+        except Exception as exc:
+            diagnostic["Method"] = "dfm_failed"
+            diagnostic["Fallback_Used"] = False
+            diagnostic["Warning_Count"] = len(caught)
+            diagnostic["Error"] = str(exc)[:300]
+            return pd.Series(dtype=float), diagnostic, None
+
+
+def generate_rolling_group_factors(config: ModelConfig) -> tuple[pd.DataFrame, pd.DataFrame]:
+    source_panels = build_group_source_panels(config.file_path)
+    factor_start_year = config.prediction_start_year - config.training_window_years
+    factor_dates = pd.date_range(
+        start=f"{factor_start_year}-01-01",
+        end=f"{config.prediction_end_year}-12-31",
+        freq="W-SUN",
+    )
+
+    factor_rows = []
+    diagnostics = []
+    start_params_by_group: dict[str, np.ndarray] = {}
+    for week_date in factor_dates:
+        window_start = week_date - pd.DateOffset(years=config.dfm_window_years)
+        row = {"Date": week_date}
+        print(f"Generating grouped DFM factors for {week_date.date()}")
+        for group_name in GROUP_NAMES:
+            panel_window = source_panels[group_name].loc[window_start:week_date]
+            factor, diagnostic, fitted_params = extract_one_group_factor(
+                panel_window,
+                group_name,
+                config.dfm_maxiter,
+                start_params_by_group.get(group_name),
+            )
+            if fitted_params is not None:
+                start_params_by_group[group_name] = fitted_params
+            diagnostic["Date"] = week_date
+            diagnostics.append(diagnostic)
+            row[group_name] = factor.iloc[-1] if not factor.empty else np.nan
+        factor_rows.append(row)
+
+    factors = pd.DataFrame(factor_rows).set_index("Date")
+    diagnostics_df = pd.DataFrame(diagnostics)
+    factors.to_excel(config.factors_file)
+    diagnostics_df.to_excel(config.diagnostics_file, index=False)
+    return factors, diagnostics_df
+
+
+def read_gdp_series(file_path: str) -> pd.Series:
+    gdp_df = read_indexed_sheet(file_path, 2)
+    gdp = gdp_df.iloc[:, 0].dropna().sort_index()
+    gdp.name = "Actual_GDP_for_Quarter"
+    return gdp
+
+
+def bet_normalized_weights(lags: int, params: np.ndarray) -> np.ndarray:
     theta1, theta2 = params
-    u = np.linspace(1e-6, 1, lags)
-    numerator = u**(theta1 - 1) * (1 - u)**(theta2 - 1)
-    return numerator / np.sum(numerator)
+    u = np.linspace(1e-6, 1 - 1e-6, lags)
+    numerator = u ** (theta1 - 1) * (1 - u) ** (theta2 - 1)
+    total = np.sum(numerator)
+    return numerator / total if total != 0 else np.full(lags, 1 / lags)
+
 
 def midas_objective_and_predict(params, y, x_high_freq, predict_mode=False):
-    """
-    Objective function for MIDAS regression using NLS, designed for ragged-edge nowcasting.
-    Can operate in two modes:
-    - Training (predict_mode=False): Returns sum of squared residuals for optimization.
-    - Prediction (predict_mode=True): Returns the single nowcast value.
-    """
-    num_hf_vars = x_high_freq.shape[1]
     theta1, theta2 = params[:2]
     beta_coeffs = params[2:]
-
-    is_single_y = not isinstance(y, pd.Series) or len(y) == 1
     y_series = y if isinstance(y, pd.Series) else pd.Series([y])
-    y_index = y_series.index
 
     y_preds = []
     valid_y = []
-
-    for i, date_lf in enumerate(y_index):
-        quarter_start = pd.to_datetime(f'{date_lf.year}-{(date_lf.quarter-1)*3+1}-01')
-        
+    for date_lf, actual in y_series.items():
+        quarter_start = pd.Period(date_lf, freq="Q").start_time
         available_hf_dates = x_high_freq.index[x_high_freq.index <= date_lf]
         if available_hf_dates.empty:
             if predict_mode:
                 return np.nan
             continue
-
         aligned_end_date = available_hf_dates.max()
         x_window = x_high_freq.loc[quarter_start:aligned_end_date]
-
-        if x_window.dropna(how='all').empty:
+        if x_window.dropna(how="all").empty:
             if predict_mode:
                 return np.nan
             continue
 
-        dynamic_lags = len(x_window)
-        weights = bet_normalized_weights(dynamic_lags, [theta1, theta2])
-        
-        # Interpolate NaNs within the window for robustness before dot product
-        x_window_filled = x_window.interpolate(method='linear', limit_direction='both')
-        
-        midas_agg = np.dot(weights, x_window_filled.values)
-        midas_agg_with_const = np.insert(midas_agg, 0, 1)
-        y_pred = np.nansum(midas_agg_with_const * beta_coeffs)
-        
+        x_window = x_window.interpolate(limit_direction="both").ffill().bfill()
+        weights = bet_normalized_weights(len(x_window), [theta1, theta2])
+        midas_agg = np.dot(weights, x_window.values)
+        y_pred = np.dot(np.insert(midas_agg, 0, 1.0), beta_coeffs)
         y_preds.append(y_pred)
-        valid_y.append(y_series.iloc[i])
+        valid_y.append(actual)
 
     if not y_preds:
         return np.nan if predict_mode else np.inf
-
     if predict_mode:
         return y_preds[0]
-    else:
-        residuals = np.array(valid_y) - np.array(y_preds)
-        return np.nansum(residuals**2)
 
-def train_midas_model(train_y, train_factors, lags):
-    initial_params = np.array([1.0, 5.0] + [0.0] * (train_factors.shape[1] + 1))
-    opt_results = minimize(
-        midas_objective_function, 
-        x0=initial_params, 
-        args=(train_y, train_factors, lags),
-        method='L-BFGS-B'
+    residuals = np.array(valid_y) - np.array(y_preds)
+    return np.nansum(residuals**2)
+
+
+def train_midas_model(train_y: pd.Series, train_factors: pd.DataFrame):
+    initial_params = np.array([1.0, 5.0, train_y.mean()] + [0.0] * train_factors.shape[1])
+    bounds = [(1, None), (1, None)] + [(None, None)] * (train_factors.shape[1] + 1)
+    return minimize(
+        midas_objective_and_predict,
+        initial_params,
+        args=(train_y, train_factors, False),
+        method="L-BFGS-B",
+        bounds=bounds,
     )
-    return opt_results.x
 
-def perform_nowcast_cycle(estimated_params, factors, target_quarter_start_date, lags):
-    nowcast_series = []
-    weighted_avg_factors_series = [] # To store the weighted average factors for each week
-    midas_weights = bet_normalized_weights(lags, estimated_params[:2])
-    
-    for week_num in range(1, lags + 1):
-        end_date = pd.to_datetime(target_quarter_start_date) + pd.DateOffset(weeks=week_num-1)
-        start_date = end_date - pd.DateOffset(weeks=lags-1)
-        
-        factor_window = factors.loc[start_date:end_date]
-        
-        if not factor_window.empty:
-            available_data = factor_window.tail(week_num)
-            available_weights = midas_weights[-len(available_data):]
-            
-            # Calculate weighted average of factors
-            weighted_avg = np.dot(available_weights / np.sum(available_weights), available_data.values)
-            weighted_avg_factors_series.append(weighted_avg)
-            
-            X_nowcast = np.concatenate(([1.0], weighted_avg))
-            quarter_nowcast = np.dot(X_nowcast, estimated_params[2:])
-            nowcast_series.append(quarter_nowcast)
-        else:
-            # Append NaNs if no data is available for the week
-            weighted_avg_factors_series.append([np.nan] * factors.shape[1])
-            nowcast_series.append(np.nan)
-            
-    return nowcast_series, pd.DataFrame(weighted_avg_factors_series, columns=[f'WAF_{i+1}' for i in range(factors.shape[1])])
 
-# --- PART 3: HISTORICAL BACKTESTING ---
-def perform_historical_backtest(y, factors, lags):
-    print("\n--- Step 2: Performing historical backtest ---")
-    backtest_results = {}
-    historical_quarters = y.dropna().index
-
-    for quarter_date in historical_quarters[4:]:
-        train_end_date = quarter_date - pd.DateOffset(days=1)
-        train_y = y[y.index <= train_end_date].dropna()
-        train_factors = factors[factors.index <= train_end_date]
-        
-        params = train_midas_model(train_y, train_factors, lags)
-        
-        nowcast_series = perform_nowcast_cycle(params, factors, quarter_date.to_period('Q').start_time, lags)
-        backtest_results[quarter_date] = nowcast_series
-        if nowcast_series:
-            pass # Suppress printing to avoid stubborn TypeError
-
-    print("Historical backtest complete.")
-    return backtest_results
-
-# --- PART 4: VISUALIZATION (ENHANCED & FIXED) ---
-def plot_future_nowcast(nowcast_series, target_quarter_start_date):
-    ax1 = plt.subplot(1, 2, 1)
-    ax1.set_title(f'未来季度临近预测 ({target_quarter_start_date.year}Q{target_quarter_start_date.quarter})')
-    ax1.set_xlabel('季度内的周数')
-    ax1.set_ylabel('预测的GDP增速 (%)')
-    ax1.grid(True, axis='y', linestyle='--', alpha=0.6)
-
-    # Robustly check for empty or all-NaN series
-    valid_series = [v for v in nowcast_series if pd.notna(v)]
-    if not valid_series:
-        ax1.text(0.5, 0.5, '无可用数据进行未来预测\n(输入数据未覆盖该季度)', ha='center', va='center', transform=ax1.transAxes)
-        ax1.set_ylim([0, 1]) # Set a default view
-        ax1.set_xticks([])
-        return
-
-    weeks = np.arange(1, len(nowcast_series) + 1)
-    # Use original nowcast_series for plotting to keep NaNs as gaps if they exist
-    bars = ax1.bar(weeks, nowcast_series, label='周度更新的GDP季度预测值', alpha=0.7, color='lightblue')
-    
-    for bar in bars:
-        yval = bar.get_height()
-        # Only add text for valid numbers
-        if pd.notna(yval):
-            ax1.text(bar.get_x() + bar.get_width()/2.0, yval + 0.01, f'{yval:.2f}', ha='center', va='bottom')
-
-    min_val, max_val = min(valid_series), max(valid_series)
-    # Add a small buffer to the limits, handle case where min==max
-    buffer = 0.5 if max_val > min_val else 1.0
-    ax1.set_ylim([min_val - buffer, max_val + buffer])
-    ax1.set_xticks(weeks)
-    ax1.legend()
-
-def plot_historical_backtest(y_true, backtest_results):
-    ax2 = plt.subplot(1, 2, 2)
-    
-    dates = list(backtest_results.keys())
-    df_plot = pd.DataFrame(index=dates)
-    df_plot['Actual_GDP'] = y_true
-    df_plot['Week1_Pred'] = [res[0] if res else np.nan for res in backtest_results.values()]
-    df_plot['Final_Pred'] = [res[-1] if res else np.nan for res in backtest_results.values()]
-
-    df_plot['Actual_GDP'].plot(ax=ax2, label='实际GDP增速', color='black', marker='o', linestyle='-', zorder=10)
-    if not df_plot['Week1_Pred'].dropna().empty:
-        df_plot['Week1_Pred'].plot(ax=ax2, label='第1周预测值', color='green', linestyle=':', marker='x')
-    if not df_plot['Final_Pred'].dropna().empty:
-        df_plot['Final_Pred'].plot(ax=ax2, label='最终周预测值', color='red', linestyle='--', marker='^')
-    
-    ax2.set_title('模型历史回测表现')
-    ax2.set_xlabel('日期')
-    ax2.set_ylabel('GDP增速 (%)')
-    ax2.legend()
-    ax2.grid(True, linestyle='--', alpha=0.6)
-
-def analyze_nowcast_changes(nowcast_series, waf_series, final_params):
-    print("\n--- Analysis of Weekly Nowcast Changes ---")
-    beta_coeffs = final_params[2:] # Get the regression coefficients [const, beta1, beta2, ...]
-    factor_betas = beta_coeffs[1:] # Betas for the factors
-
-    for i in range(1, len(nowcast_series)):
-        prev_pred = nowcast_series[i-1]
-        curr_pred = nowcast_series[i]
-        
-        if pd.isna(prev_pred) or pd.isna(curr_pred):
-            continue
-
-        change_in_pred = curr_pred - prev_pred
-        
-        prev_waf = waf_series.iloc[i-1]
-        curr_waf = waf_series.iloc[i]
-        change_in_waf = curr_waf - prev_waf
-        
-        # Contribution of each factor to the change in prediction
-        contributions = change_in_waf * factor_betas
-        
-        print(f"\nWeek {i} -> Week {i+1}: GDP Nowcast changed by {change_in_pred:.3f}% (from {prev_pred:.3f}% to {curr_pred:.3f}%)")
-        
-        # Find the factor that contributed the most to the change
-        if not contributions.empty:
-            max_contrib_idx = contributions.abs().idxmax()
-            max_contrib_val = contributions[max_contrib_idx]
-            factor_name = f"Factor {int(max_contrib_idx.split('_')[1])}"
-
-            print(f"  - Main Driver: {factor_name} contributed {max_contrib_val:.3f} to the change.")
-            print(f"    (Its weighted average changed from {prev_waf[max_contrib_idx]:.3f} to {curr_waf[max_contrib_idx]:.3f}) ")
-
-# --- MAIN EXECUTION BLOCK ---
-if __name__ == "__main__":
-    # --- Model Execution Settings ---
-    RUN_DFM_STAGE = True
-    FILE_PATH = '样本.xls'
-    FACTORS_FILE = 'dfm_factors.xlsx'
-    K_FACTORS = 3
-    PREDICTION_START_YEAR = 2021
-    PREDICTION_END_YEAR = 2026
-    TRAINING_WINDOW_YEARS = 2 # This now applies to both DFM and MIDAS
-
-    # --- 1. DFM Stage: Generate Factors with a Rolling Window ---
-    if RUN_DFM_STAGE:
-        print("--- Stage 1: Running DFM with a weekly rolling window to generate factors ---")
-        print("(This will be a very long process, run only once to generate the historical factor file)")
-
-        # Determine the full range for which factors need to be generated
-        factor_gen_start_date = pd.to_datetime(f'{PREDICTION_START_YEAR}-01-01')
-        factor_gen_end_date = pd.to_datetime('2026-05-03')
-        weekly_factor_dates = pd.date_range(start=factor_gen_start_date, end=factor_gen_end_date, freq='W-SUN')
-
-        all_weekly_factors = []
-        # Loop through each week to generate a factor based on a rolling window of past data
-        for week_date in weekly_factor_dates:
-            # Define the 3-year raw data window to get a ~2-year processed window
-            end_date_dfm = week_date
-            start_date_dfm = end_date_dfm - pd.DateOffset(years=TRAINING_WINDOW_YEARS + 1)
-            
-            print(f"  Generating factor for week {week_date.date()} using data from {start_date_dfm.date()} to {end_date_dfm.date()}...")
-
-            # Run DFM on this specific 3-year rolling window
-            rolling_factors = extract_weekly_factors(
-                FILE_PATH,
-                k_factors=K_FACTORS,
-                start_date=start_date_dfm,
-                end_date=end_date_dfm
-            )
-
-            # Extract only the very last factor value corresponding to the current week
-            if rolling_factors is not None and not rolling_factors.empty:
-                latest_factor = rolling_factors.iloc[[-1]] # Keep as DataFrame
-                all_weekly_factors.append(latest_factor)
-        
-        # Concatenate all single-week factors into a full historical series
-        if all_weekly_factors:
-            hf_factors_full = pd.concat(all_weekly_factors)
-            print("\nSuccessfully generated the complete rolling-factor time series.")
-            try:
-                hf_factors_full.to_excel(FACTORS_FILE)
-                print(f"Complete rolling factors saved to {FACTORS_FILE}")
-            except Exception as e:
-                print(f"Error saving rolling factors to Excel: {e}")
-        else:
-            print("\nNo factors were generated. Exiting.")
-            sys.exit(1)
-
-    else: # If not running the DFM stage, load the pre-generated file
-        print(f"--- Stage 1: Skipping DFM, loading factors from {FACTORS_FILE} ---")
-        try:
-            hf_factors_full = pd.read_excel(FACTORS_FILE, index_col=0, parse_dates=True)
-            print("  Factors loaded successfully.")
-        except FileNotFoundError:
-            print(f"  Error: {FACTORS_FILE} not found. Please run the DFM stage first by setting RUN_DFM_STAGE = True.")
-            sys.exit(1)
-
-    # --- 2. MIDAS Stage: Rolling Window Training and Weekly Prediction (Logic Unchanged) ---
-    print("\n--- Stage 2: Starting MIDAS rolling window training and weekly prediction ---")
-    xls = pd.ExcelFile(FILE_PATH)
-    gdp_quarterly_raw = pd.read_excel(xls, '季度', index_col=0, parse_dates=True)['中国:GDP:不变价:当季同比']
-    gdp_quarterly_raw.dropna(inplace=True)
-    gdp_quarterly_raw.sort_index(inplace=True)
-
+def run_midas_backtest(config: ModelConfig, factors: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    gdp = read_gdp_series(config.file_path)
     all_weekly_nowcasts = []
+    processed_quarters = 0
 
-    # Main Loop for Annual MIDAS Training
-    for year in range(PREDICTION_START_YEAR, PREDICTION_END_YEAR + 1):
-        print(f"\n===== Processing Year: {year} =====")
-        
-        train_start_date = pd.to_datetime(f'{year - TRAINING_WINDOW_YEARS}-01-01')
-        train_end_date = pd.to_datetime(f'{year - 1}-12-31')
-        print(f"  Training window: {train_start_date.date()} to {train_end_date.date()}")
+    for year in range(config.prediction_start_year, config.prediction_end_year + 1):
+        train_start = pd.Timestamp(f"{year - config.training_window_years}-01-01")
+        train_end = pd.Timestamp(f"{year - 1}-12-31")
+        train_y = gdp.loc[train_start:train_end]
+        train_factors = factors.loc[train_start:train_end].dropna(how="all")
 
-        train_gdp = gdp_quarterly_raw.loc[train_start_date:train_end_date]
-        train_factors = hf_factors_full.loc[train_start_date:train_end_date]
-
-        first_valid_factor_date = train_factors.dropna(how='all').index.min()
-        train_gdp = train_gdp[train_gdp.index >= first_valid_factor_date]
-        train_factors = train_factors[train_factors.index >= first_valid_factor_date]
-
-        if train_gdp.empty or train_factors.empty:
-            print(f"  Skipping year {year} due to insufficient training data.")
+        if train_y.empty or train_factors.empty:
+            print(f"Skipping {year}: insufficient MIDAS training data")
             continue
 
-        print(f"  Training MIDAS model for {year}...")
-        initial_params = np.array([1.0, 5.0] + [0.0] * (train_factors.shape[1] + 1))
-        bounds = [(1, None), (1, None)] + [(None, None)] * (train_factors.shape[1] + 1)
+        first_factor_date = train_factors.index.min()
+        train_y = train_y[train_y.index >= first_factor_date]
+        print(f"Training MIDAS for {year}: {len(train_y)} GDP obs, {len(train_factors)} factor rows")
+        result = train_midas_model(train_y, train_factors)
+        print(f"MIDAS {year} success={result.success}, objective={result.fun:.4f}")
 
-        result = minimize(
-            midas_objective_and_predict,
-            initial_params,
-            args=(train_gdp, train_factors, False),
-            method='L-BFGS-B',
-            bounds=bounds
-        )
-        optimal_params = result.x
-        print(f"  MIDAS training for {year} complete.")
+        for quarter in range(1, 5):
+            if processed_quarters >= config.max_backtest_quarters:
+                break
+            target_period = pd.Period(f"{year}Q{quarter}", freq="Q")
+            quarter_start = target_period.start_time
+            quarter_end = target_period.end_time.normalize()
+            weekly_dates = pd.date_range(quarter_start, quarter_end, freq="W-SUN")
+            actual_obs = gdp[(gdp.index.year == year) & (gdp.index.quarter == quarter)]
+            actual = actual_obs.iloc[0] if not actual_obs.empty else np.nan
 
-        # Weekly Prediction Loop
-        pred_start_date = f'{year}-01-01'
-        pred_end_date = '2026-05-03' if year == PREDICTION_END_YEAR else f'{year}-12-31'
-        weekly_prediction_dates = pd.date_range(start=pred_start_date, end=pred_end_date, freq='W-SUN')
+            for week_date in weekly_dates:
+                predict_factors = factors.loc[:week_date]
+                dummy_y = pd.Series([0.0], index=[quarter_end])
+                nowcast = midas_objective_and_predict(
+                    result.x,
+                    dummy_y,
+                    predict_factors,
+                    predict_mode=True,
+                )
+                all_weekly_nowcasts.append(
+                    {
+                        "Date": week_date,
+                        "Target_Quarter": f"{year}-Q{quarter}",
+                        "Actual_GDP_for_Quarter": actual,
+                        "Weekly_Nowcast": nowcast,
+                    }
+                )
+            processed_quarters += 1
 
-        for week_date in weekly_prediction_dates:
-            current_quarter = week_date.quarter
-            quarter_end_date = pd.to_datetime(f'{year}-Q{current_quarter}').to_period('Q').end_time
+    weekly_df = pd.DataFrame(all_weekly_nowcasts)
+    if weekly_df.empty:
+        return weekly_df, pd.DataFrame()
 
-            try:
-                gdp_target_observation = gdp_quarterly_raw[(gdp_quarterly_raw.index.year == year) & (gdp_quarterly_raw.index.quarter == current_quarter)]
-                actual_gdp = gdp_target_observation.iloc[0] if not gdp_target_observation.empty else np.nan
-            except (KeyError, IndexError):
-                actual_gdp = np.nan
+    weekly_df = weekly_df.set_index("Date")
+    final_df = (
+        weekly_df.reset_index()
+        .sort_values("Date")
+        .groupby("Target_Quarter", as_index=False)
+        .tail(1)
+        .copy()
+    )
+    final_df["Forecast_Error"] = final_df["Weekly_Nowcast"] - final_df["Actual_GDP_for_Quarter"]
+    final_df["Abs_Error"] = final_df["Forecast_Error"].abs()
+    final_df = final_df[
+        [
+            "Target_Quarter",
+            "Date",
+            "Actual_GDP_for_Quarter",
+            "Weekly_Nowcast",
+            "Forecast_Error",
+            "Abs_Error",
+        ]
+    ].rename(columns={"Date": "Last_Forecast_Date"})
 
-            predict_factors = hf_factors_full.loc[:week_date]
-            
-            dummy_y_for_prediction = pd.Series([0], index=[quarter_end_date])
+    weekly_df.to_excel(config.weekly_nowcasts_file)
+    final_df.to_excel(config.quarter_summary_file, index=False)
+    return weekly_df, final_df
 
-            nowcast_value = midas_objective_and_predict(
-                optimal_params,
-                dummy_y_for_prediction,
-                predict_factors,
-                predict_mode=True
-            )
 
-            all_weekly_nowcasts.append({
-                'Date': week_date,
-                'Target_Quarter': f'{year}-Q{current_quarter}',
-                'Actual_GDP_for_Quarter': actual_gdp,
-                'Weekly_Nowcast': nowcast_value
-            })
-            print(f"  -> Week {week_date.date()}: Nowcast for Q{current_quarter} = {nowcast_value:.2f}")
+def print_backtest_metrics(final_df: pd.DataFrame) -> None:
+    valid = final_df.dropna(subset=["Actual_GDP_for_Quarter", "Weekly_Nowcast"])
+    if valid.empty:
+        print("No valid backtest rows for metrics.")
+        return
+    err = valid["Forecast_Error"]
+    print("\nFinal-quarter backtest results:")
+    print(valid.to_string(index=False))
+    print("\nMetrics:")
+    print(f"MAE  = {err.abs().mean():.4f}")
+    print(f"RMSE = {np.sqrt(np.mean(err ** 2)):.4f}")
+    print(f"Bias = {err.mean():.4f}")
 
-    # --- 3. Format and Save Final Results to Excel ---
-    print("\n===== Formatting and Saving Weekly Nowcast Results =====")
-    results_df = pd.DataFrame(all_weekly_nowcasts).set_index('Date')
-    
-    print(results_df.head().to_string())
-    print("...")
-    print(results_df.tail().to_string())
-    
-    try:
-        results_df.to_excel("gdp_weekly_nowcasts.xlsx")
-        print("\nWeekly GDP nowcast time series successfully saved to gdp_weekly_nowcasts.xlsx")
-    except Exception as e:
-        print(f"\nError saving results to Excel: {e}")
+
+def main() -> None:
+    config = parse_args()
+    if config.run_dfm_stage:
+        factors, diagnostics = generate_rolling_group_factors(config)
+        conv = diagnostics.groupby("Group")["Converged"].mean()
+        print("\nDFM convergence rate by group:")
+        print(conv.to_string())
+    else:
+        factors = pd.read_excel(config.factors_file, index_col=0, parse_dates=True)
+
+    print("\nGrouped factors tail:")
+    print(factors.tail().to_string())
+
+    _, final_df = run_midas_backtest(config, factors)
+    print_backtest_metrics(final_df)
+
+
+if __name__ == "__main__":
+    main()

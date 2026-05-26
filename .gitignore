@@ -20,6 +20,7 @@ factor_loadings*.xlsx
 gdp_weekly_nowcasts*.xlsx
 quarter_final_prediction_vs_actual*.xlsx
 quarter_final_prediction_vs_actual*.png
+grouped_*.xlsx
 
 # OS/editor noise
 .DS_Store
